@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ordinal Visualizer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;600&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0a0b10;--surface:#10111a;--border:#1e2030;
+  --text:#c8cad8;--dim:#5a5e72;
+  --accent:#e8b46e;--accent2:#a78bfa;--warm:#ff6b35;--hi:#f0c860;
+}
+html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:'DM Sans',system-ui,sans-serif}
+body{display:flex;flex-direction:column}
+
+header{display:flex;align-items:center;gap:14px;padding:8px 16px;background:var(--surface);border-bottom:1px solid var(--border);flex-shrink:0;z-index:10}
+header h1{font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:600;letter-spacing:.08em;color:var(--accent);text-transform:uppercase;white-space:nowrap}
+.tabs{display:flex;gap:2px;background:var(--bg);border-radius:6px;padding:2px}
+.tab{font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:500;padding:4px 12px;border:none;border-radius:4px;background:transparent;color:var(--dim);cursor:pointer;transition:all .15s}
+.tab:hover{color:var(--text)}.tab.active{background:var(--border);color:var(--accent)}
+
+.legend{display:flex;align-items:center;gap:12px;font-size:10px;color:var(--dim)}
+.legend-item{display:flex;align-items:center;gap:3px}
+.legend-dot{width:7px;height:7px;border-radius:50%}
+
+.search-box{display:flex;gap:3px;margin-left:auto}
+.search-box input{font-family:'JetBrains Mono',monospace;font-size:11px;padding:4px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);width:200px;outline:none;transition:border-color .15s}
+.search-box input:focus{border-color:var(--accent)}
+.search-box input::placeholder{color:var(--dim)}
+.search-box button{font-size:11px;font-weight:600;padding:4px 10px;background:var(--border);border:1px solid transparent;border-radius:4px;color:var(--text);cursor:pointer;transition:all .15s}
+.search-box button:hover{background:var(--accent);color:var(--bg)}
+
+.canvas-wrap{flex:1;position:relative;overflow:hidden}
+canvas{display:block;width:100%;height:100%;cursor:crosshair}
+
+#tooltip{position:fixed;display:none;font-family:'JetBrains Mono',monospace;font-size:12px;padding:5px 10px;background:#1a1c28ee;border:1px solid var(--accent);border-radius:4px;color:var(--text);pointer-events:none;white-space:nowrap;backdrop-filter:blur(6px);z-index:100;box-shadow:0 4px 20px rgba(0,0,0,.5);line-height:1.5}
+#tooltip b{color:var(--accent)}
+#tooltip .dim{font-size:10px;color:var(--dim)}
+
+footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:5px 16px;background:var(--surface);border-top:1px solid var(--border);flex-shrink:0;flex-wrap:wrap}
+.range-group{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--dim)}
+.range-group label{font-family:'JetBrains Mono',monospace;font-weight:600;color:var(--dim)}
+.range-group input{font-family:'JetBrains Mono',monospace;font-size:10px;padding:2px 6px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--accent);width:140px;outline:none}
+.range-group input:focus{border-color:var(--accent)}
+.range-group .ord{font-family:'JetBrains Mono',monospace;font-size:10px;color:#7b88a0;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+#info{font-family:'JetBrains Mono',monospace;font-size:9px;color:var(--dim)}
+.help{font-size:9px;color:var(--dim)}
+.help kbd{display:inline-block;font-family:'JetBrains Mono',monospace;font-size:8px;padding:1px 4px;background:var(--bg);border:1px solid var(--border);border-radius:2px;margin:0 1px}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>∞ Ordinal Vis</h1>
+  <div class="tabs">
+    <button class="tab" id="btn-cnf">CNF (ε₀)</button>
+    <button class="tab active" id="btn-pss">PSS (BMS₂)</button>
+  </div>
+  <div class="legend">
+    <div class="legend-item"><div class="legend-dot" style="background:#f08250"></div>major</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#e8b46e"></div>notable</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#6e9ec5"></div>minor</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#3d3d56"></div>faint</div>
+  </div>
+  <div class="search-box">
+    <input type="text" id="search" placeholder="e.g. w^2 or (0,0)(1,1)" spellcheck="false">
+    <button id="search-go">Go</button>
+  </div>
+</header>
+
+<div class="canvas-wrap">
+  <canvas id="c"></canvas>
+</div>
+
+<div id="tooltip"></div>
+
+<footer>
+  <div class="range-group">
+    <label>L</label>
+    <input type="text" id="in-left" spellcheck="false">
+    <span class="ord" id="lbl-left"></span>
+  </div>
+  <div class="range-group">
+    <label>R</label>
+    <input type="text" id="in-right" spellcheck="false">
+    <span class="ord" id="lbl-right"></span>
+  </div>
+  <div id="info"></div>
+  <div class="help">
+    <kbd>scroll</kbd> zoom
+    <kbd>drag</kbd> pan
+    <kbd>←→↑↓</kbd> nav
+    <kbd>Home</kbd> reset
+  </div>
+</footer>
+
+<script>BUNDLE_PLACEHOLDER</script>
+</body>
+</html>
