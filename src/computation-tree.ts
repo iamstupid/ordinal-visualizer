@@ -36,6 +36,8 @@ export class ComputationTree<O extends Ordinal> {
   readonly ordinals: (O | null)[];     // [17]
   readonly generators: (Generator<O> | null)[]; // [8]
   private readonly subtrees: (ComputationTree<O> | null)[]; // [16]
+  readonly parent: ComputationTree<O> | null;
+  readonly indexInParent: number;
 
   constructor(
     ordLb: O | null,
@@ -44,7 +46,11 @@ export class ComputationTree<O extends Ordinal> {
     numUb: Real,
     k: number,
     gen: Generator<O> | null,
+    parent: ComputationTree<O> | null = null,
+    indexInParent: number = -1,
   ) {
+    this.parent = parent;
+    this.indexInParent = indexInParent;
     this.kLevel = k;
     this.starting = numLb;
     this.ending = numUb;
@@ -126,6 +132,8 @@ export class ComputationTree<O extends Ordinal> {
       this.childBound(id + 1),
       this.kLevel + 4,
       id & 1 ? this.generators[id >> 1] : null,
+      this,
+      id,
     );
     this.subtrees[id] = tree;
     return tree;
@@ -203,6 +211,66 @@ export class ComputationTree<O extends Ordinal> {
     const child = this.access(id);
     if (!child) return { lower: this.childBound(id), upper: this.childBound(id + 1), exact: null };
     return child.reverseLookup(o, maxK);
+  }
+
+  // ─── Navigation (for incremental cursor) ──────────────────────
+
+  /** Find the leftmost non-null descendant at the given target depth. */
+  leftmostDescendant(targetK: number): ComputationTree<O> | null {
+    if (this.kLevel >= targetK) return this;
+    for (let i = 0; i < 16; i++) {
+      const child = this.access(i);
+      if (child) {
+        const d = child.leftmostDescendant(targetK);
+        if (d) return d;
+      }
+    }
+    return null;
+  }
+
+  /** Find the rightmost non-null descendant at the given target depth. */
+  rightmostDescendant(targetK: number): ComputationTree<O> | null {
+    if (this.kLevel >= targetK) return this;
+    for (let i = 15; i >= 0; i--) {
+      const child = this.access(i);
+      if (child) {
+        const d = child.rightmostDescendant(targetK);
+        if (d) return d;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Walk to the next leaf at targetK depth via parent pointers.
+   * Tries right siblings, then ascends. Returns null at root boundary.
+   */
+  nextLeaf(targetK: number): ComputationTree<O> | null {
+    if (!this.parent) return null;
+    for (let i = this.indexInParent + 1; i < 16; i++) {
+      const sib = this.parent.access(i);
+      if (sib) {
+        const d = sib.leftmostDescendant(targetK);
+        if (d) return d;
+      }
+    }
+    return this.parent.nextLeaf(targetK);
+  }
+
+  /**
+   * Walk to the previous leaf at targetK depth via parent pointers.
+   * Tries left siblings, then ascends. Returns null at root boundary.
+   */
+  prevLeaf(targetK: number): ComputationTree<O> | null {
+    if (!this.parent) return null;
+    for (let i = this.indexInParent - 1; i >= 0; i--) {
+      const sib = this.parent.access(i);
+      if (sib) {
+        const d = sib.rightmostDescendant(targetK);
+        if (d) return d;
+      }
+    }
+    return this.parent.prevLeaf(targetK);
   }
 }
 
@@ -306,5 +374,195 @@ export class OrdinalMap<O extends Ordinal> {
         return { lower: r, upper: r, exact: r };
       }
     }
+  }
+
+  // ─── Cross-interval navigation (for TreeCursor) ──────────────
+
+  /** Navigate to next leaf across integer interval boundaries. */
+  nextLeaf(leaf: ComputationTree<O>, targetK: number): ComputationTree<O> | null {
+    const next = leaf.nextLeaf(targetK);
+    if (next) return next;
+    // Walk up to root to find interval index
+    let root: ComputationTree<O> = leaf;
+    while (root.parent) root = root.parent;
+    const nextTree = this.getTree(root.starting.integral + 1);
+    if (!nextTree) return null;
+    return nextTree.leftmostDescendant(targetK);
+  }
+
+  /** Navigate to previous leaf across integer interval boundaries. */
+  prevLeaf(leaf: ComputationTree<O>, targetK: number): ComputationTree<O> | null {
+    const prev = leaf.prevLeaf(targetK);
+    if (prev) return prev;
+    let root: ComputationTree<O> = leaf;
+    while (root.parent) root = root.parent;
+    const idx = root.starting.integral;
+    if (idx <= 0) return null;
+    const prevTree = this.getTree(idx - 1);
+    if (!prevTree) return null;
+    return prevTree.rightmostDescendant(targetK);
+  }
+}
+
+/**
+ * Incremental cursor for efficient viewport-based tree queries.
+ *
+ * Maintains a set of leaf-level nodes and updates them incrementally
+ * on pan (extend/trim edges) and zoom (ascend/descend). Avoids
+ * re-traversing from root on every frame.
+ */
+export class TreeCursor<O extends Ordinal> {
+  private ordMap: OrdinalMap<O>;
+  private leaves: ComputationTree<O>[] = [];
+  private _targetK: number = 0;
+  private _allNodes: ComputationTree<O>[] | null = null;
+  private readonly _toStringCache = new Map<O, string>();
+
+  constructor(ordMap: OrdinalMap<O>) {
+    this.ordMap = ordMap;
+  }
+
+  invalidate(): void {
+    this.leaves = [];
+    this._allNodes = null;
+    this._toStringCache.clear();
+  }
+
+  /** Cached toString for ordinals. Only computes on first access. */
+  cachedToString(o: O): string {
+    let s = this._toStringCache.get(o);
+    if (s === undefined) {
+      s = o.toString();
+      this._toStringCache.set(o, s);
+    }
+    return s;
+  }
+
+  /**
+   * Update the cursor for the given viewport [left, right] at depth targetK.
+   * Returns all unique tree nodes from leaves up to roots in the visible range.
+   *
+   * On small pans: extends/trims leaf edges — O(new leaves).
+   * On zoom: ascends or descends existing leaves — O(leaves × depth delta).
+   * On large jumps: falls back to full range query from root.
+   */
+  update(left: Real, right: Real, targetK: number): ComputationTree<O>[] {
+    const prevNodes = this._allNodes;
+    this._allNodes = null;
+
+    if (this.leaves.length === 0) {
+      // Full recompute when no cached state
+      this.leaves = this.ordMap.query(left, right, targetK);
+      this._targetK = targetK;
+    } else {
+      // Handle depth change first
+      if (targetK > this._targetK) {
+        this.descendLeaves(targetK);
+      } else if (targetK < this._targetK) {
+        this.ascendLeaves(targetK);
+      }
+      this._targetK = targetK;
+
+      // Trim leaves outside viewport
+      this.leaves = this.leaves.filter(l =>
+        right.ge(l.starting) && left.le(l.ending)
+      );
+
+      if (this.leaves.length === 0) {
+        // View jumped completely, fall back to full query
+        this.leaves = this.ordMap.query(left, right, targetK);
+      } else {
+        // Extend left edge
+        while (this.leaves[0].starting.gt(left)) {
+          const prev = this.ordMap.prevLeaf(this.leaves[0], targetK);
+          if (!prev) break;
+          this.leaves.unshift(prev);
+        }
+
+        // Extend right edge
+        while (this.leaves[this.leaves.length - 1].ending.lt(right)) {
+          const next = this.ordMap.nextLeaf(
+            this.leaves[this.leaves.length - 1], targetK,
+          );
+          if (!next) break;
+          this.leaves.push(next);
+        }
+      }
+    }
+
+    const result = this.collectNodes();
+    this.evictCache(prevNodes, result);
+    return result;
+  }
+
+  /** Evict toString cache entries for ordinals in nodes that left the active set. */
+  private evictCache(
+    prevNodes: ComputationTree<O>[] | null,
+    currentNodes: ComputationTree<O>[],
+  ): void {
+    if (!prevNodes || this._toStringCache.size === 0) return;
+    const currentSet = new Set(currentNodes);
+    for (const node of prevNodes) {
+      if (!currentSet.has(node)) {
+        for (let i = 0; i <= 16; i++) {
+          const o = node.ordinals[i];
+          if (o) this._toStringCache.delete(o);
+        }
+      }
+    }
+  }
+
+  /**
+   * Collect all unique nodes from leaves up to roots.
+   * These are all the tree nodes whose entries() should be rendered.
+   */
+  private collectNodes(): ComputationTree<O>[] {
+    if (this._allNodes) return this._allNodes;
+    const seen = new Set<ComputationTree<O>>();
+    const result: ComputationTree<O>[] = [];
+    for (const leaf of this.leaves) {
+      let node: ComputationTree<O> | null = leaf;
+      while (node && !seen.has(node)) {
+        seen.add(node);
+        result.push(node);
+        node = node.parent;
+      }
+    }
+    this._allNodes = result;
+    return result;
+  }
+
+  /** Zoom in: replace each leaf with its descendants at the new depth. */
+  private descendLeaves(targetK: number): void {
+    const newLeaves: ComputationTree<O>[] = [];
+    for (const leaf of this.leaves) {
+      this.collectAtDepth(leaf, targetK, newLeaves);
+    }
+    this.leaves = newLeaves;
+  }
+
+  private collectAtDepth(
+    node: ComputationTree<O>, targetK: number, out: ComputationTree<O>[],
+  ): void {
+    if (node.kLevel >= targetK) { out.push(node); return; }
+    for (let i = 0; i < 16; i++) {
+      const child = node.access(i);
+      if (child) this.collectAtDepth(child, targetK, out);
+    }
+  }
+
+  /** Zoom out: walk up from each leaf to the ancestor at the new depth. */
+  private ascendLeaves(targetK: number): void {
+    const seen = new Set<ComputationTree<O>>();
+    const newLeaves: ComputationTree<O>[] = [];
+    for (const leaf of this.leaves) {
+      let node: ComputationTree<O> | null = leaf;
+      while (node && node.kLevel > targetK && node.parent) node = node.parent;
+      if (node && !seen.has(node)) {
+        seen.add(node);
+        newLeaves.push(node);
+      }
+    }
+    this.leaves = newLeaves;
   }
 }

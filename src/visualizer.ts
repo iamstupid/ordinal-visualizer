@@ -1,6 +1,6 @@
 import { CNFNotation } from "./cnf";
 import { PSS, PSSNotation } from "./pss";
-import { ComputationTree, OrdinalMap } from "./computation-tree";
+import { OrdinalMap, TreeCursor } from "./computation-tree";
 import { Real } from "./real";
 import { Ordinal, OrdinalNotation } from "./ordinal";
 
@@ -23,6 +23,7 @@ let viewLeft  = Real.fromHex("0", 8);
 let viewRight = Real.fromHex("3", 8);
 let notation: OrdinalNotation = new PSSNotation();
 let ordMap = new OrdinalMap<Ordinal>(notation);
+let cursor = new TreeCursor<Ordinal>(ordMap);
 
 let dpr = window.devicePixelRatio || 1;
 let W: number, H: number;
@@ -105,10 +106,19 @@ function lerpColor(t: number): string {
 
 interface Tick {
   x: number;
-  label: string;
+  label: string | null;       // null = not yet computed (lazy)
+  ordinal: Ordinal | null;    // reference for lazy toString via cursor cache
   depth: number;
   h: number;
   color: string;
+}
+
+/** Resolve a tick's label on demand, using the cursor's toString cache. */
+function getLabel(t: Tick): string {
+  if (t.label !== null) return t.label;
+  if (!t.ordinal) return "";
+  t.label = cursor.cachedToString(t.ordinal);
+  return t.label;
 }
 
 let lastTicks: Tick[] = [];
@@ -125,44 +135,37 @@ function gatherTicks(): Tick[] {
   const lo = Math.max(0, Math.floor(loF));
   const hi = Math.ceil(hiF) + 1;
 
-  function push(x: number, label: string, depth: number) {
+  function push(x: number, ordinal: Ordinal | null, depth: number, fixedLabel?: string) {
     const h = tickHeight(l2s, depth);
     const t = (h - minH) / (maxH - minH);
-    ticks.push({ x, label, depth, h, color: lerpColor(t) });
+    ticks.push({ x, label: fixedLabel ?? null, ordinal, depth, h, color: lerpColor(t) });
   }
 
+  // Integer boundary ticks (depth 0, not part of any tree's entries)
   for (let i = lo; i <= hi; i++) {
     const tree = ordMap.getTree(i);
     if (!tree) break;
     if (i >= 0) {
       const r = Real.integer(i, 8);
       const x = realToX(r);
-      if (x >= -80 && x <= W + 80)
-        push(x, i === 0 ? "0" : (tree.ordinals[0]?.toString() ?? ""), 0);
+      if (x >= -80 && x <= W + 80) {
+        if (i === 0) push(x, null, 0, "0");
+        else push(x, tree.ordinals[0], 0);
+      }
     }
-    collect(tree, tK, push);
   }
-  return ticks;
-}
 
-function collect(
-  tree: ComputationTree<Ordinal>, tK: number,
-  push: (x: number, label: string, depth: number) => void,
-) {
-  for (const e of tree.entries()) {
-    const x = realToX(e.real);
-    if (x >= -80 && x <= W + 80)
-      push(x, e.ordinal.toString(), e.real.bitDepth());
-  }
-  if (tree.kLevel < tK) {
-    for (let i = 0; i < 16; i++) {
-      const clo = tree.childBound(i);
-      const chi = tree.childBound(i + 1);
-      if (realToX(chi) < -80 || realToX(clo) > W + 80) continue;
-      const child = tree.access(i);
-      if (child) collect(child, tK, push);
+  // Incremental tree query via cursor: returns all nodes from leaves to roots
+  const nodes = cursor.update(viewLeft, viewRight, tK);
+  for (const node of nodes) {
+    for (const e of node.entries()) {
+      const x = realToX(e.real);
+      if (x >= -80 && x <= W + 80)
+        push(x, e.ordinal, e.real.bitDepth());
     }
   }
+
+  return ticks;
 }
 
 // ─── Render ──────────────────────────────────────────────────
@@ -175,7 +178,7 @@ const LDIM  = "#7a7a8a";
 const HI    = "#f0c860";
 
 let highlightReal: Real | null = null;
-let hoveredTick: { x: number; depth: number; label: string } | null = null;
+let hoveredTick: { x: number; depth: number } | null = null;
 
 function isHovered(t: Tick): boolean {
   return hoveredTick !== null && Math.abs(t.x - hoveredTick.x) < 0.5 && t.depth === hoveredTick.depth;
@@ -238,13 +241,14 @@ function render() {
   ctx.textAlign = "center";
 
   for (const t of cands) {
+    const lbl = getLabel(t);
     const fs = t.h >= maxH * 0.85 ? 13 : t.h >= maxH * 0.65 ? 11 : 10;
-    const estW = t.label.length * fs * 0.52 + 12;
+    const estW = lbl.length * fs * 0.52 + 12;
     if (labelSlots.some(sx => Math.abs(sx - t.x) < estW * 0.55)) continue;
     labelSlots.push(t.x);
     ctx.font = `${t.h >= maxH * 0.85 ? "600" : "400"} ${fs}px 'JetBrains Mono','Fira Code',monospace`;
     ctx.fillStyle = t.h >= maxH * 0.65 ? LABEL : LDIM;
-    ctx.fillText(t.label, t.x, axisY - t.h - 3);
+    ctx.fillText(lbl, t.x, axisY - t.h - 3);
   }
 
   // Axis numbers
@@ -296,10 +300,10 @@ function updateHover(cx: number, cy: number) {
   if (best && bestD < 60) {
     const changed = !hoveredTick || Math.abs(best.x - hoveredTick.x) > 0.5 || best.depth !== hoveredTick.depth;
     if (changed) {
-      hoveredTick = { x: best.x, depth: best.depth, label: best.label };
+      hoveredTick = { x: best.x, depth: best.depth };
       render();
     }
-    tooltip.innerHTML = `<b>${best.label}</b>`;
+    tooltip.innerHTML = `<b>${getLabel(best)}</b>`;
     tooltip.style.display = "block";
     tooltip.style.left = `${cx + 14}px`;
     tooltip.style.top = `${cy - 30}px`;
@@ -381,6 +385,7 @@ function setNotation(name: string) {
   $("btn-" + name).classList.add("active");
   notation = name === "cnf" ? new CNFNotation() : new PSSNotation();
   ordMap = new OrdinalMap<Ordinal>(notation);
+  cursor = new TreeCursor<Ordinal>(ordMap);
   highlightReal = null; hoveredTick = null; render();
 }
 $("btn-cnf").addEventListener("click", () => setNotation("cnf"));
@@ -411,6 +416,113 @@ function doSearch() {
     render();
   } catch (e) { console.error("Parse error:", e); }
 }
+
+// ─── Touch (mobile pan / pinch-zoom / tap-tooltip) ──────────
+
+let touchDragId: number | null = null;
+let touchDragX0 = 0;
+let touchDragVL: Real = viewLeft;
+let touchDragVR: Real = viewRight;
+let pinchDist0 = 0;
+let pinchMidX0 = 0;
+let pinchPivot: Real = viewLeft;
+let pinchVL: Real = viewLeft;
+let pinchVR: Real = viewRight;
+let touchMoved = false;
+let touchStartTime = 0;
+
+canvas.addEventListener("touchstart", (e) => {
+  e.preventDefault();
+  tooltip.style.display = "none";
+  if (hoveredTick) { hoveredTick = null; }
+
+  if (e.touches.length === 1) {
+    // Single finger → pan
+    touchDragId = e.touches[0].identifier;
+    touchDragX0 = e.touches[0].clientX;
+    touchDragVL = viewLeft;
+    touchDragVR = viewRight;
+    touchMoved = false;
+    touchStartTime = performance.now();
+  } else if (e.touches.length >= 2) {
+    // Two fingers → pinch zoom
+    touchDragId = null;
+    const a = e.touches[0], b = e.touches[1];
+    pinchDist0 = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    const rect = canvas.getBoundingClientRect();
+    pinchMidX0 = (a.clientX + b.clientX) / 2 - rect.left;
+    pinchPivot = xToReal(pinchMidX0);
+    pinchVL = viewLeft;
+    pinchVR = viewRight;
+    touchMoved = true;
+  }
+}, { passive: false });
+
+canvas.addEventListener("touchmove", (e) => {
+  e.preventDefault();
+
+  if (e.touches.length >= 2) {
+    // Pinch zoom + pan
+    const a = e.touches[0], b = e.touches[1];
+    const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    if (dist < 1) return;
+    const scale = pinchDist0 / dist;
+
+    // Scale view around pivot
+    const sL = Real.interpolate(pinchPivot, pinchVL, scale);
+    const sR = Real.interpolate(pinchPivot, pinchVR, scale);
+    if (sR.compare(sL) <= 0) return;
+
+    // Pan: compensate for midpoint shift
+    const rect = canvas.getBoundingClientRect();
+    const midX = (a.clientX + b.clientX) / 2 - rect.left;
+    const panF = -(midX - pinchMidX0) / W;
+    viewLeft = Real.interpolate(sL, sR, panF);
+    viewRight = Real.interpolate(sL, sR, 1 + panF);
+    if (viewLeft.integral < 0) {
+      const span = viewRight.toFloat() - viewLeft.toFloat();
+      viewLeft = Real.integer(0, 8); viewRight = Real.fromFloat(span, 8);
+    }
+    render();
+  } else if (e.touches.length === 1 && touchDragId !== null) {
+    // Single finger pan
+    const dx = e.touches[0].clientX - touchDragX0;
+    if (Math.abs(dx) > 3) touchMoved = true;
+    const f = -dx / W;
+    viewLeft = Real.interpolate(touchDragVL, touchDragVR, f);
+    viewRight = Real.interpolate(touchDragVL, touchDragVR, 1 + f);
+    if (viewLeft.integral < 0) {
+      const span = viewRight.toFloat() - viewLeft.toFloat();
+      viewLeft = Real.integer(0, 8); viewRight = Real.fromFloat(span, 8);
+    }
+    render();
+  }
+}, { passive: false });
+
+canvas.addEventListener("touchend", (e) => {
+  e.preventDefault();
+
+  if (e.touches.length === 0) {
+    // All fingers lifted — check for tap
+    if (!touchMoved && performance.now() - touchStartTime < 300) {
+      const t = e.changedTouches[0];
+      updateHover(t.clientX, t.clientY);
+    }
+    touchDragId = null;
+  } else if (e.touches.length === 1) {
+    // Went from 2→1: restart as pan from current position
+    touchDragId = e.touches[0].identifier;
+    touchDragX0 = e.touches[0].clientX;
+    touchDragVL = viewLeft;
+    touchDragVR = viewRight;
+    touchMoved = true;
+  }
+}, { passive: false });
+
+canvas.addEventListener("touchcancel", () => {
+  touchDragId = null;
+  tooltip.style.display = "none";
+});
 
 // ─── Range input editing ─────────────────────────────────────
 
